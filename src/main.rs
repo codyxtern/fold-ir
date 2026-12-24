@@ -32,7 +32,10 @@ fn main() -> ExitCode {
     };
     let (folded, report) = fold_module(&module);
     print!("{}", folded.render());
-    eprintln!("folded {} instruction(s)", report.folded);
+    eprintln!(
+        "folded {} instruction(s), applied {} identity rule(s)",
+        report.folded, report.identities
+    );
     ExitCode::SUCCESS
 }
 
