@@ -3,16 +3,20 @@
 use std::collections::HashMap;
 
 use crate::ir::{Inst, Module, Operand};
+use crate::rules;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FoldReport {
     pub folded: usize,
+    pub identities: usize,
 }
 
-/// Fold every binary operation whose operands resolve to constants.
+/// Fold every binary operation whose operands resolve to constants, then
+/// apply algebraic identity rules to the remaining operations.
 ///
 /// Folded results are emitted as `const` instructions so later uses can be
-/// rewritten through the value map.
+/// rewritten through the value map. Identity rewrites alias the destination
+/// to the surviving operand and emit no instruction.
 pub fn fold_module(module: &Module) -> (Module, FoldReport) {
     let mut values: HashMap<String, Operand> = HashMap::new();
     let mut insts = Vec::new();
@@ -27,33 +31,29 @@ pub fn fold_module(module: &Module) -> (Module, FoldReport) {
             Inst::Bin { dst, op, lhs, rhs } => {
                 let lhs = resolve(&values, lhs);
                 let rhs = resolve(&values, rhs);
-                let folded = match (&lhs, &rhs) {
-                    (Operand::Const(a), Operand::Const(b)) => {
-                        op.eval(*a, *b).map(|value| Inst::Const {
+                if let (Operand::Const(a), Operand::Const(b)) = (&lhs, &rhs) {
+                    if let Some(value) = op.eval(*a, *b) {
+                        values.insert(dst.clone(), Operand::Const(value));
+                        insts.push(Inst::Const {
                             dst: dst.clone(),
                             value,
-                        })
-                    }
-                    _ => None,
-                };
-                match folded {
-                    Some(inst) => {
-                        if let Inst::Const { value, .. } = &inst {
-                            values.insert(dst.clone(), Operand::Const(*value));
-                        }
-                        insts.push(inst);
-                        report.folded += 1;
-                    }
-                    None => {
-                        values.insert(dst.clone(), Operand::Var(dst.clone()));
-                        insts.push(Inst::Bin {
-                            dst: dst.clone(),
-                            op: *op,
-                            lhs,
-                            rhs,
                         });
+                        report.folded += 1;
+                        continue;
                     }
                 }
+                if let Some(rewritten) = rules::simplify(*op, &lhs, &rhs) {
+                    values.insert(dst.clone(), rewritten);
+                    report.identities += 1;
+                    continue;
+                }
+                values.insert(dst.clone(), Operand::Var(dst.clone()));
+                insts.push(Inst::Bin {
+                    dst: dst.clone(),
+                    op: *op,
+                    lhs,
+                    rhs,
+                });
             }
         }
     }
@@ -80,6 +80,7 @@ mod tests {
         let module = Module::parse("a = const 2\nb = add a 3\nc = mul b 4\n").unwrap();
         let (folded, report) = fold_module(&module);
         assert_eq!(report.folded, 2);
+        assert_eq!(report.identities, 0);
         assert_eq!(folded.render(), "a = const 2\nb = const 5\nc = const 20\n");
     }
 
@@ -88,6 +89,7 @@ mod tests {
         let module = Module::parse("x = add a 3\n").unwrap();
         let (folded, report) = fold_module(&module);
         assert_eq!(report.folded, 0);
+        assert_eq!(report.identities, 0);
         assert_eq!(folded.render(), "x = add a 3\n");
     }
 
@@ -104,6 +106,25 @@ mod tests {
         let module = Module::parse("t = div 10 0\n").unwrap();
         let (folded, report) = fold_module(&module);
         assert_eq!(report.folded, 0);
+        assert_eq!(report.identities, 0);
         assert_eq!(folded.render(), "t = div 10 0\n");
+    }
+
+    #[test]
+    fn simplifies_identity_chain() {
+        let module = Module::parse("a = add x 0\nb = mul a 1\nc = add b y\n").unwrap();
+        let (folded, report) = fold_module(&module);
+        assert_eq!(report.folded, 0);
+        assert_eq!(report.identities, 2);
+        assert_eq!(folded.render(), "c = add x y\n");
+    }
+
+    #[test]
+    fn mul_by_zero_feeds_constant_folding() {
+        let module = Module::parse("z = mul y 0\nw = add z 5\n").unwrap();
+        let (folded, report) = fold_module(&module);
+        assert_eq!(report.folded, 1);
+        assert_eq!(report.identities, 1);
+        assert_eq!(folded.render(), "w = const 5\n");
     }
 }
